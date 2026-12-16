@@ -25,11 +25,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -859,20 +861,32 @@ func handleGroupRoute(w http.ResponseWriter, req *http.Request, ks *keyStore, st
 	}
 
 	// 全部成员都失败了 → 先区分"暂时"与"永久":
-	//   暂时性(有成员在冷却, 30s 内恢复): 服务端代等 —— 每隔 unavailableRetryWait 重选一轮成员,
+	//   暂时性(有成员在冷却): 服务端代等 —— 每隔 unavailableRetryWait 重选一轮成员,
 	//     最多等 unavailableMaxHold; 期间任一成员恢复即继续服务。对客户端只是"这次请求慢了一点"。
-	//   永久性(全是禁用/认证隔离/过期): 无冷却可等, 立刻 429 + Retry-After(重试无意义)。
+	//   永久性(全是禁用/认证隔离/过期): 无冷却可等, 立刻 429(重试无意义)。
+	//   代等预算耗尽但成员仍在冷却: 立刻 429 + 准确的 Retry-After(最近的冷却到期时间),
+	//     让会等待重试的客户端在正确的时间点回来, 而不是拿一个写死的 30s 反复撞冷却墙。
 	anyCooling := false
+	earliest := time.Time{} // 最近的冷却到期时刻
 	for _, m := range sortedMembers {
-		if gm.memberStatus(m).IsCooling {
+		if st := gm.memberStatus(m); st.IsCooling {
 			anyCooling = true
-			break
+			if earliest.IsZero() || st.CoolUntil.Before(earliest) {
+				earliest = st.CoolUntil
+			}
 		}
 	}
-	if !anyCooling || time.Since(holdStart) >= unavailableMaxHold {
-		log.Printf("group 全部成员不可用(%s): group=%s",
-			map[bool]string{true: "冷却超时", false: "全部永久不可用"}[anyCooling], groupName)
-		w.Header().Set("Retry-After", "30")
+	remained := unavailableMaxHold - time.Since(holdStart)
+	if !anyCooling || remained <= 0 {
+		ra := 30
+		if anyCooling {
+			if ra = int(math.Ceil(time.Until(earliest).Seconds())); ra < 1 {
+				ra = 1
+			}
+		}
+		log.Printf("group 全部成员不可用(%s, 建议 %ds 后重试): group=%s",
+			map[bool]string{true: "冷却超时", false: "全部永久不可用"}[anyCooling], ra, groupName)
+		w.Header().Set("Retry-After", strconv.Itoa(ra))
 		http.Error(w, "所有上游成员暂时不可用,已进入限流冷却,请稍后重试 (group: "+groupName+")\n", http.StatusTooManyRequests)
 		return
 	}

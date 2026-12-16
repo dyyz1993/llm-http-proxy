@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -144,5 +145,51 @@ func TestHold_TimeoutReturns429(t *testing.T) {
 	}
 	if resp.Header.Get("Retry-After") == "" {
 		t.Error("应带 Retry-After")
+	}
+}
+
+// TestHold_BudgetExhausted_AccurateRetryAfter 代等预算耗尽时, Retry-After 应为
+// 到最近冷却到期的准确秒数(而非写死的 30) —— 让会等待的客户端在正确的时间点回来。
+func TestHold_BudgetExhausted_AccurateRetryAfter(t *testing.T) {
+	oldMax := unavailableMaxHold
+	unavailableMaxHold = 200 * time.Millisecond
+	defer func() { unavailableMaxHold = oldMax }()
+
+	backend := echoHoldBackend()
+	defer backend.Close()
+
+	ks := newKeyStore()
+	ks.configs["m1"] = KeyConfig{Key: "sk-1", Header: "Authorization"}
+	// 4 分钟冷却: 超出代等预算, 但 Retry-After 应给出准确值
+	ks.groups = map[string]GroupConfig{
+		"pool": {Members: []string{"m1"}, OnStatus: []int{402, 429, 502, 503}, Cooldown: "1m"},
+	}
+	ks.groupMgr.updateGroups(ks.groups)
+	ks.groupMgr.markCooldownWithDuration("m1", "pool", 429, 4*time.Minute)
+
+	stats := newStatsCollector()
+	us := newUsageStats()
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handleGroupRoute(w, r, ks, stats, us, "pool", backend.URL+"/v1/test")
+	}))
+	defer proxy.Close()
+
+	resp, err := http.Get(proxy.URL + "/g/pool/" + backend.URL + "/v1/test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("应返回 429, got %d", resp.StatusCode)
+	}
+	ra := resp.Header.Get("Retry-After")
+	sec, err := strconv.Atoi(ra)
+	if err != nil {
+		t.Fatalf("Retry-After 应为数字, got %q: %v", ra, err)
+	}
+	// 冷却 4 分钟, 扣除测试耗时, Retry-After 应在 3~4.5 分钟之间
+	if sec < 180 || sec > 270 {
+		t.Errorf("Retry-After 应准确反映剩余冷却(约 200~260s), got %ds", sec)
 	}
 }
