@@ -494,7 +494,7 @@ func helpTextGroup(aliasExample string) string {
    - 用量到 90%% 让位(留 10%% 给并发突发)
    - 到 98%% 绝对让位(避免 429)
 2. 某成员返回 429/502 等可切换状态码时,自动冷却并切下一个成员。
-3. 所有成员都不可用时返回 503 + Retry-After: 60。
+3. 所有成员都不可用时返回 429 + Retry-After: 60(AI 客户端会等待重试; 503 会被客户端当作终态直接报错)。
 4. SSE 流式 / WebSocket 全程透传。
 
 ---
@@ -852,9 +852,12 @@ func handleGroupRoute(w http.ResponseWriter, req *http.Request, ks *keyStore, st
 	}
 
 	// 全部成员都失败了
+	// 返回 429(而非 503): 主流 AI 客户端(ZCode/Codex)对 429 会按 Retry-After 等待并重试,
+	// 对 503 不重试直接报错 —— 而成员冷却(30s~5m)后是会恢复的, 客户端重试大概率能成功。
+	// 语义上这是"全体成员都在限流冷却中", 429 更贴切。(2026-12-16 用户定)
 	log.Printf("group 全部成员不可用: group=%s", groupName)
 	w.Header().Set("Retry-After", "60")
-	http.Error(w, "所有上游成员暂时不可用,请稍后重试 (group: "+groupName+")\n", http.StatusServiceUnavailable)
+	http.Error(w, "所有上游成员暂时不可用,已进入限流冷却,请按 Retry-After 等待后重试 (group: "+groupName+")\n", http.StatusTooManyRequests)
 }
 
 // transientCooldown 瞬时故障(502/503/402/连接失败/开场死/空流)的冷却时长。
@@ -1086,8 +1089,9 @@ func handleGroupWebSocket(w http.ResponseWriter, req *http.Request, ks *keyStore
 		return
 	}
 
-	// 全部冷却/拦截
-	http.Error(w, "所有上游成员暂时不可用 (WS)\n", http.StatusServiceUnavailable)
+	// 全部冷却/拦截 (与 group HTTP 路由一致: 429 让 AI 客户端等待重试, 503 会被当作终态)
+	w.Header().Set("Retry-After", "60")
+	http.Error(w, "所有上游成员暂时不可用 (WS)\n", http.StatusTooManyRequests)
 }
 
 // groupWriter 是 group 路由专用的 ResponseWriter。

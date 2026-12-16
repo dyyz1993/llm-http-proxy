@@ -220,8 +220,8 @@ func TestGroupRoute_AllMembersDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusServiceUnavailable {
-		t.Errorf("全员禁用应返回 503, got %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("全员禁用应返回 429(让 AI 客户端等待重试, 非 503 终态), got %d", resp.StatusCode)
 	}
 }
 
