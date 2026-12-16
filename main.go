@@ -687,6 +687,13 @@ func handleGroupRoute(w http.ResponseWriter, req *http.Request, ks *keyStore, st
 		req.Body.Close()
 	}
 
+	// 记录"全员不可用"的等待起点(首次进入时写入 context, 递归重试时沿用以计算已等时长)。
+	// 全员冷却时会在末尾等服务端代等重试, 见函数末尾的 unavailableMaxHold。
+	if req.Context().Value(groupHoldKey{}) == nil {
+		req = req.WithContext(context.WithValue(req.Context(), groupHoldKey{}, time.Now()))
+	}
+	holdStart := req.Context().Value(groupHoldKey{}).(time.Time)
+
 	// 动态排序(用量/窗口分档)之后应用置顶:置顶成员压过所有档位,
 	// 冷却中的置顶成员在下方循环里被跳过,流量自动落到其后的成员。
 	// activePins 已过滤到期/达到请求数的置顶(读时判定,自动解除);
@@ -851,19 +858,59 @@ func handleGroupRoute(w http.ResponseWriter, req *http.Request, ks *keyStore, st
 	nextMember:
 	}
 
-	// 全部成员都失败了
-	// 返回 429(而非 503): 主流 AI 客户端(ZCode/Codex)对 429 会按 Retry-After 等待并重试,
-	// 对 503 不重试直接报错 —— 而成员冷却(30s~5m)后是会恢复的, 客户端重试大概率能成功。
-	// 语义上这是"全体成员都在限流冷却中", 429 更贴切。(2026-12-16 用户定)
-	log.Printf("group 全部成员不可用: group=%s", groupName)
-	w.Header().Set("Retry-After", "60")
-	http.Error(w, "所有上游成员暂时不可用,已进入限流冷却,请按 Retry-After 等待后重试 (group: "+groupName+")\n", http.StatusTooManyRequests)
+	// 全部成员都失败了 → 先区分"暂时"与"永久":
+	//   暂时性(有成员在冷却, 30s 内恢复): 服务端代等 —— 每隔 unavailableRetryWait 重选一轮成员,
+	//     最多等 unavailableMaxHold; 期间任一成员恢复即继续服务。对客户端只是"这次请求慢了一点"。
+	//   永久性(全是禁用/认证隔离/过期): 无冷却可等, 立刻 429 + Retry-After(重试无意义)。
+	anyCooling := false
+	for _, m := range sortedMembers {
+		if gm.memberStatus(m).IsCooling {
+			anyCooling = true
+			break
+		}
+	}
+	if !anyCooling || time.Since(holdStart) >= unavailableMaxHold {
+		log.Printf("group 全部成员不可用(%s): group=%s",
+			map[bool]string{true: "冷却超时", false: "全部永久不可用"}[anyCooling], groupName)
+		w.Header().Set("Retry-After", "30")
+		http.Error(w, "所有上游成员暂时不可用,已进入限流冷却,请稍后重试 (group: "+groupName+")\n", http.StatusTooManyRequests)
+		return
+	}
+	// 暂时性 → 服务端代等后重选一轮(递归); 递归前把 body 装回 req(上一轮循环已把 req.Body 读到 EOF)。
+	if bodyBuf != nil {
+		req.Body = io.NopCloser(bytes.NewReader(bodyBuf))
+		req.ContentLength = int64(len(bodyBuf))
+	}
+	select {
+	case <-time.After(unavailableRetryWait):
+	case <-req.Context().Done(): // 客户端中途放弃, 不再等
+		return
+	}
+	log.Printf("group 全员冷却中, 等待 %v 后重选成员: group=%s (本请求已等 %v)",
+		unavailableRetryWait, groupName, time.Since(holdStart).Round(time.Second))
+	handleGroupRoute(w, req, ks, stats, us, groupName, target)
 }
 
 // transientCooldown 瞬时故障(502/503/402/连接失败/开场死/空流)的冷却时长。
 // 2026-11-25 从 30s 收紧为 3s:线上 502 实测多为秒级瞬断(11ms~2s 返回),
 // 30s 让成员白白缺席;3s 留一点缓冲避免同秒内反复撞同一故障边缘。
 const transientCooldown = 3 * time.Second
+
+// 全员不可用时的"服务端代等"参数 (2026-12-16):
+// 实测 ZCode 对 503 不重试、对 429 直接停下 —— 两种终态码都会让客户端失败。
+// 而全员不可用是临时态(成员冷却 3s~5m 后恢复), 所以网关代客户端等:
+// 在 handleGroupRoute 里每 unavailableRetryWait 重选一轮成员, 最多等 unavailableMaxHold,
+// 期间任一成员冷却到期即恢复服务; 超时才返回 429(此时确实无成员可用, 客户端停下是合理的)。
+const (
+	unavailableRetryWait = 2 * time.Second
+)
+
+// unavailableMaxHold 全员不可用时的最长代等时间。包级 var 便于测试覆盖; 生产默认 45s,
+// 覆盖场景: 成员冷却(3s 瞬时~5m 额度)与 group 级配额窗口(最长 24h)结束后恢复服务。
+var unavailableMaxHold = 45 * time.Second
+
+// groupHoldKey 标记请求进入 handleGroupRoute 的时刻, 递归重试时经 context 传递以计算已等待时长。
+type groupHoldKey struct{}
 
 // group 成员排序阈值(双维度:用量 + 时间)。
 const (
